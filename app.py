@@ -2,6 +2,7 @@ import datetime
 import hashlib
 import json
 import os
+import random
 import sys
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,6 @@ BOT_ID = os.environ.get("GROUPME_BOT_ID", "").strip()
 STATE_PATH = Path(os.environ.get("WORDLE_STATE_PATH", "wordle_state.json"))
 MAX_GUESSES = 6
 
-# Small built-in target list so daily games work without extra files.
 WORDS = [
     "CRANE", "SLATE", "AUDIO", "RAISE", "STARE", "PLANT", "STONE", "LIGHT",
     "BRAVE", "CHARM", "DRIFT", "EAGLE", "FLAME", "GHOST", "HEART", "IVORY",
@@ -40,10 +40,16 @@ def target_for_date(date_str: str) -> str:
     return WORDS[idx]
 
 
-def default_state(date_str: str) -> dict[str, Any]:
+def pick_new_target(exclude: str | None = None) -> str:
+    choices = [w for w in WORDS if w != exclude] if exclude else WORDS
+    return random.choice(choices)
+
+
+def default_state(date_str: str, round_num: int = 1, target: str | None = None) -> dict[str, Any]:
     return {
         "date": date_str,
-        "target": target_for_date(date_str),
+        "round": round_num,
+        "target": target or target_for_date(date_str),
         "guesses": [],  # list of {"player": str, "guess": str, "tiles": str}
         "solved_by": None,
         "game_over": False,
@@ -70,6 +76,7 @@ def load_state() -> dict[str, Any]:
         save_state(state)
         return state
 
+    raw.setdefault("round", 1)
     return raw
 
 
@@ -107,7 +114,8 @@ def score_guess(guess: str, target: str) -> str:
 
 def format_board(state: dict[str, Any]) -> str:
     guesses = state["guesses"]
-    header = f"Wordle ({state['date']}) — {len(guesses)}/{MAX_GUESSES}"
+    round_num = state.get("round", 1)
+    header = f"Wordle ({state['date']} • Round {round_num}) — {len(guesses)}/{MAX_GUESSES}"
     if not guesses:
         return header
 
@@ -116,85 +124,15 @@ def format_board(state: dict[str, Any]) -> str:
         lines.append(f"{i}. {entry['tiles']}  {entry['guess']} ({entry['player']})")
 
     if state["solved_by"]:
-        lines.append(f"Solved by {state['solved_by']}!")
+        lines.append(f"Solved by {state['solved_by']}! Send !newword to start the next round.")
     elif state["game_over"]:
-        lines.append(f"Out of guesses! Word was {state['target']}.")
+        lines.append(f"Out of guesses! Word was {state['target']}. Send !newword to start the next round.")
 
     return "\n".join(lines)
 
 
-def handle_guess(player: str, guess: str) -> str:
-    state = load_state()
-    clean = "".join(ch for ch in guess.upper() if ch.isalpha())
-
-    if len(clean) != 5:
-        return "Guesses must be exactly 5 letters (example: !guess CRANE)."
-
-    if state["game_over"]:
-        return f"Today's Wordle ({state['date']}) is already finished.\n" + format_board(state)
-
-    tiles = score_guess(clean, state["target"])
-    state["guesses"].append({"player": player, "guess": clean, "tiles": tiles})
-
-    if clean == state["target"]:
-        state["solved_by"] = player
-        state["game_over"] = True
-    elif len(state["guesses"]) >= MAX_GUESSES:
-        state["game_over"] = True
-
-    save_state(state)
-    return format_board(state)
-
-
-def post_to_groupme(text: str) -> None:
-    if not BOT_ID or BOT_ID == "YOUR_BOT_ID_HERE":
-        log(f"[DRY RUN] {text}")
-        return
-
-    try:
-        resp = requests.post(
-            "https://api.groupme.com/v3/bots/post",
-            json={"bot_id": BOT_ID, "text": text},
-            timeout=10,
-        )
-        log(f"[GROUPME POST] status={resp.status_code} body={resp.text}")
-    except Exception as exc:
-        log(f"[GROUPME POST ERROR] {exc!r}")
-
-
-@app.get("/health")
-def health():
-    return jsonify({"ok": True}), 200
-
-
-@app.post("/webhook")
-def webhook():
-    data = request.get_json(silent=True) or {}
-    sender_type = data.get("sender_type")
-    sender_name = (data.get("name") or "Player").strip()
-    text = (data.get("text") or "").strip()
-
-    log(f"[WEBHOOK] sender_type={sender_type!r} name={sender_name!r} text={text!r}")
-
-    if sender_type == "bot":
-        log("[WEBHOOK] Ignored bot message")
-        return jsonify({"ok": True}), 200
-
-    try:
-        lower = text.lower()
-        if lower == "!wordle":
-            state = load_state()
-            post_to_groupme(format_board(state))
-        elif lower.startswith("!guess"):
-            parts = text.split(maxsplit=1)
-            guess = parts[1].strip() if len(parts) > 1 else ""
-            post_to_groupme(handle_guess(sender_name, guess))
-    except Exception as exc:
-        log(f"[WEBHOOK ERROR] {exc!r}")
-
-    return jsonify({"ok": True}), 200
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5000"))
-    app.run(host="0.0.0.0", port=port)
+def start_new_round(player: str) -> str:
+    current = load_state()
+    next_round = current.get("round", 1) + 1
+    new_target = pick_new_target(exclude=current.get("target"))
+    state = default_state(today_str(), round_num=next_round, target
