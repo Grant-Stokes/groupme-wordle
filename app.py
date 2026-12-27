@@ -135,4 +135,4 @@ def start_new_round(player: str) -> str:
     current = load_state()
     next_round = current.get("round", 1) + 1
     new_target = pick_new_target(exclude=current.get("target"))
-    state = default_state(today_str(), round_num=next_round, target
+    state = default_state(today_str(), round_num=next_round, target=new_target)
