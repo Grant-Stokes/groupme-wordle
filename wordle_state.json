@@ -1,0 +1,12 @@
+{
+  "date": "2026-12-26",
+  "target": "STARE",
+  "guesses": [
+    {
+      "user": "Grant",
+      "word": "CRANE",
+      "grid": "\u2b1b\ud83d\udfe8\ud83d\udfe9\u2b1b\ud83d\udfe9"
+    }
+  ],
+  "status": "playing"
+}
