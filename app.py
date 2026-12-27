@@ -139,4 +139,3 @@ def start_new_round(player: str) -> str:
     save_state(state)
     return format_board(state)
 
-@app.post("/webhook")
