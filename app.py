@@ -1,145 +1,200 @@
+import datetime
+import hashlib
 import json
 import os
-import random
-from datetime import date
+import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any
 
 import requests
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
-BOT_ID = os.environ.get("GROUPME_BOT_ID", "YOUR_BOT_ID_HERE")
+BOT_ID = os.environ.get("GROUPME_BOT_ID", "").strip()
 STATE_PATH = Path(os.environ.get("WORDLE_STATE_PATH", "wordle_state.json"))
+MAX_GUESSES = 6
 
-# Swap this out for a larger curated 5-letter answer/allowed-guess list.
+# Small built-in target list so daily games work without extra files.
 WORDS = [
-    "CRANE", "SLATE", "AUDIO", "STARE", "PLANT", "BRICK", "FLAME", "GHOST",
-    "HONEY", "LIGHT", "MANGO", "NIGHT", "OCEAN", "PRIDE", "QUEST", "RIVER",
-    "STONE", "TIGER", "UNITY", "VAPOR", "WHALE", "ZEBRA", "EERIE", "ROBOT",
+    "CRANE", "SLATE", "AUDIO", "RAISE", "STARE", "PLANT", "STONE", "LIGHT",
+    "BRAVE", "CHARM", "DRIFT", "EAGLE", "FLAME", "GHOST", "HEART", "IVORY",
+    "JOKER", "KNIFE", "LEMON", "MANGO", "NIGHT", "OLIVE", "PEARL", "QUEST",
+    "RIVER", "SOLAR", "TIGER", "ULTRA", "VIVID", "WHALE", "YOUTH", "ZEBRA",
+    "BLEND", "CLOUD", "DOUBT", "EMBER", "FROST", "GLOBE", "HONEY", "INDEX",
+    "JUICE", "KARMA", "LOGIC", "MAPLE", "NOBLE", "ORBIT", "PRISM", "QUART",
 ]
 
 
-def load_state() -> Dict:
-    today = date.today().isoformat()
-    if STATE_PATH.exists():
-        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        if data.get("date") == today:
-            return data
+def log(msg: str) -> None:
+    print(msg, file=sys.stdout, flush=True)
 
+
+def today_str() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def target_for_date(date_str: str) -> str:
+    digest = hashlib.sha256(date_str.encode("utf-8")).hexdigest()
+    idx = int(digest, 16) % len(WORDS)
+    return WORDS[idx]
+
+
+def default_state(date_str: str) -> dict[str, Any]:
     return {
-        "date": today,
-        "target": random.choice(WORDS),
-        "guesses": [],  # list of {"user": str, "word": str, "grid": str}
-        "status": "playing",  # "playing" | "won" | "lost"
+        "date": date_str,
+        "target": target_for_date(date_str),
+        "guesses": [],  # list of {"player": str, "guess": str, "tiles": str}
+        "solved_by": None,
+        "game_over": False,
     }
 
 
-def save_state(state: Dict) -> None:
-    STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+def load_state() -> dict[str, Any]:
+    today = today_str()
+    if not STATE_PATH.exists():
+        state = default_state(today)
+        save_state(state)
+        return state
+
+    try:
+        raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log(f"[STATE READ ERROR] {exc!r} — resetting state")
+        state = default_state(today)
+        save_state(state)
+        return state
+
+    if raw.get("date") != today:
+        state = default_state(today)
+        save_state(state)
+        return state
+
+    return raw
+
+
+def save_state(state: dict[str, Any]) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = STATE_PATH.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp_path.replace(STATE_PATH)
 
 
 def score_guess(guess: str, target: str) -> str:
-    """Two-pass Wordle scoring so duplicate letters match Wordle rules."""
-    guess = guess.upper()
-    target = target.upper()
-    tiles: List[Optional[str]] = [None] * 5
-    remaining: Dict[str, int] = {}
+    """Two-pass Wordle scoring so duplicate letters are counted accurately."""
+    result = ["⬜"] * 5
+    remaining: dict[str, int] = {}
 
-    # Pass 1: exact matches
+    # Pass 1: exact matches (greens)
     for i in range(5):
         if guess[i] == target[i]:
-            tiles[i] = "🟩"
+            result[i] = "🟩"
         else:
-            remaining[target[i]] = remaining.get(target[i], 0) + 1
+            ch = target[i]
+            remaining[ch] = remaining.get(ch, 0) + 1
 
-    # Pass 2: wrong-position matches using remaining counts
+    # Pass 2: misplaced matches (yellows)
     for i in range(5):
-        if tiles[i] is None:
-            ch = guess[i]
-            if remaining.get(ch, 0) > 0:
-                tiles[i] = "🟨"
-                remaining[ch] -= 1
-            else:
-                tiles[i] = "⬛"
+        if result[i] == "🟩":
+            continue
+        ch = guess[i]
+        if remaining.get(ch, 0) > 0:
+            result[i] = "🟨"
+            remaining[ch] -= 1
 
-    return "".join(tiles)  # type: ignore[arg-type]
+    return "".join(result)
+
+
+def format_board(state: dict[str, Any]) -> str:
+    guesses = state["guesses"]
+    header = f"Wordle ({state['date']}) — {len(guesses)}/{MAX_GUESSES}"
+    if not guesses:
+        return header
+
+    lines = [header]
+    for i, entry in enumerate(guesses, start=1):
+        lines.append(f"{i}. {entry['tiles']}  {entry['guess']} ({entry['player']})")
+
+    if state["solved_by"]:
+        lines.append(f"Solved by {state['solved_by']}!")
+    elif state["game_over"]:
+        lines.append(f"Out of guesses! Word was {state['target']}.")
+
+    return "\n".join(lines)
+
+
+def handle_guess(player: str, guess: str) -> str:
+    state = load_state()
+    clean = "".join(ch for ch in guess.upper() if ch.isalpha())
+
+    if len(clean) != 5:
+        return "Guesses must be exactly 5 letters (example: !guess CRANE)."
+
+    if state["game_over"]:
+        return f"Today's Wordle ({state['date']}) is already finished.\n" + format_board(state)
+
+    tiles = score_guess(clean, state["target"])
+    state["guesses"].append({"player": player, "guess": clean, "tiles": tiles})
+
+    if clean == state["target"]:
+        state["solved_by"] = player
+        state["game_over"] = True
+    elif len(state["guesses"]) >= MAX_GUESSES:
+        state["game_over"] = True
+
+    save_state(state)
+    return format_board(state)
 
 
 def post_to_groupme(text: str) -> None:
-    if BOT_ID == "YOUR_BOT_ID_HERE":
-        print(f"[DRY RUN] {text}")
+    if not BOT_ID or BOT_ID == "YOUR_BOT_ID_HERE":
+        log(f"[DRY RUN] {text}")
         return
 
-    resp = requests.post(
-        "https://api.groupme.com/v3/bots/post",
-        json={"bot_id": BOT_ID, "text": text},
-        timeout=10,
-    )
-    resp.raise_for_status()
+    try:
+        resp = requests.post(
+            "https://api.groupme.com/v3/bots/post",
+            json={"bot_id": BOT_ID, "text": text},
+            timeout=10,
+        )
+        log(f"[GROUPME POST] status={resp.status_code} body={resp.text}")
+    except Exception as exc:
+        log(f"[GROUPME POST ERROR] {exc!r}")
 
 
-def format_board(state: Dict) -> str:
-    lines = [f"Wordle ({state['date']}) — {len(state['guesses'])}/6"]
-    for entry in state["guesses"]:
-        lines.append(f"{entry['grid']}  {entry['word']} ({entry['user']})")
-    return "\n".join(lines)
+@app.get("/health")
+def health():
+    return jsonify({"ok": True}), 200
 
 
 @app.post("/webhook")
 def webhook():
-    payload = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True) or {}
+    sender_type = data.get("sender_type")
+    sender_name = (data.get("name") or "Player").strip()
+    text = (data.get("text") or "").strip()
 
-    # Ignore bot messages to prevent infinite loops.
-    if payload.get("sender_type") == "bot":
-        return jsonify({"ok": True})
+    log(f"[WEBHOOK] sender_type={sender_type!r} name={sender_name!r} text={text!r}")
 
-    sender = payload.get("name", "Player")
-    text = (payload.get("text") or "").strip()
-    upper = text.upper()
+    if sender_type == "bot":
+        log("[WEBHOOK] Ignored bot message")
+        return jsonify({"ok": True}), 200
 
-    state = load_state()
-
-    if upper in ("!WORDLE", "!BOARD"):
-        post_to_groupme(format_board(state))
-        return jsonify({"ok": True})
-
-    if upper.startswith("!GUESS "):
-        parts = upper.split()
-        if len(parts) != 2 or len(parts[1]) != 5 or not parts[1].isalpha():
-            post_to_groupme("Send a 5-letter guess like: !guess CRANE")
-            return jsonify({"ok": True})
-
-        if state["status"] != "playing":
-            post_to_groupme(
-                f"Today's game is already over ({state['status']}). "
-                f"Word was {state['target']}."
-            )
-            return jsonify({"ok": True})
-
-        guess = parts[1]
-        grid = score_guess(guess, state["target"])
-        state["guesses"].append({"user": sender, "word": guess, "grid": grid})
-
-        if guess == state["target"]:
-            state["status"] = "won"
-            save_state(state)
-            post_to_groupme(
-                f"{format_board(state)}\n\n{sender} nailed it! 🎉"
-            )
-        elif len(state["guesses"]) >= 6:
-            state["status"] = "lost"
-            save_state(state)
-            post_to_groupme(
-                f"{format_board(state)}\n\nOut of guesses! Word was {state['target']}."
-            )
-        else:
-            save_state(state)
+    try:
+        lower = text.lower()
+        if lower == "!wordle":
+            state = load_state()
             post_to_groupme(format_board(state))
+        elif lower.startswith("!guess"):
+            parts = text.split(maxsplit=1)
+            guess = parts[1].strip() if len(parts) > 1 else ""
+            post_to_groupme(handle_guess(sender_name, guess))
+    except Exception as exc:
+        log(f"[WEBHOOK ERROR] {exc!r}")
 
-    return jsonify({"ok": True})
+    return jsonify({"ok": True}), 200
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port)
