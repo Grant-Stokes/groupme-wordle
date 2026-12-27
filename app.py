@@ -137,5 +137,91 @@ def start_new_round(player: str) -> str:
     new_target = pick_new_target(exclude=current.get("target"))
     state = default_state(today_str(), round_num=next_round, target=new_target)
     save_state(state)
+    return f"{player} started a new word!\n" + format_board(state)
+
+
+def handle_guess(player: str, guess: str) -> str:
+    state = load_state()
+    clean = "".join(ch for ch in guess.upper() if ch.isalpha())
+
+    if len(clean) != 5:
+        return "Guesses must be exactly 5 letters (example: !guess CRANE)."
+
+    if state["game_over"]:
+        return (
+            f"Round {state.get('round', 1)} is already finished! "
+            f"Send !newword to start a fresh word.\n" + format_board(state)
+        )
+
+    tiles = score_guess(clean, state["target"])
+    state["guesses"].append({"player": player, "guess": clean, "tiles": tiles})
+
+    if clean == state["target"]:
+        state["solved_by"] = player
+        state["game_over"] = True
+    elif len(state["guesses"]) >= MAX_GUESSES:
+        state["game_over"] = True
+
+    save_state(state)
     return format_board(state)
 
+
+def post_to_groupme(text: str) -> None:
+    if not BOT_ID or BOT_ID == "YOUR_BOT_ID_HERE":
+        log(f"[DRY RUN] {text}")
+        return
+
+    try:
+        resp = requests.post(
+            "https://api.groupme.com/v3/bots/post",
+            json={"bot_id": BOT_ID, "text": text},
+            timeout=10,
+        )
+        log(f"[GROUPME POST] status={resp.status_code} body={resp.text}")
+    except Exception as exc:
+        log(f"[GROUPME POST ERROR] {exc!r}")
+
+
+@app.get("/")
+def index():
+    return jsonify({"ok": True, "service": "groupme-wordle"}), 200
+
+
+@app.get("/health")
+def health():
+    return jsonify({"ok": True}), 200
+
+
+@app.post("/webhook")
+def webhook():
+    data = request.get_json(silent=True) or {}
+    sender_type = data.get("sender_type")
+    sender_name = (data.get("name") or "Player").strip()
+    text = (data.get("text") or "").strip()
+
+    log(f"[WEBHOOK] sender_type={sender_type!r} name={sender_name!r} text={text!r}")
+
+    if sender_type == "bot":
+        log("[WEBHOOK] Ignored bot message")
+        return jsonify({"ok": True}), 200
+
+    try:
+        lower = text.lower()
+        if lower == "!wordle":
+            state = load_state()
+            post_to_groupme(format_board(state))
+        elif lower == "!newword":
+            post_to_groupme(start_new_round(sender_name))
+        elif lower.startswith("!guess"):
+            parts = text.split(maxsplit=1)
+            guess = parts[1].strip() if len(parts) > 1 else ""
+            post_to_groupme(handle_guess(sender_name, guess))
+    except Exception as exc:
+        log(f"[WEBHOOK ERROR] {exc!r}")
+
+    return jsonify({"ok": True}), 200
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port)
