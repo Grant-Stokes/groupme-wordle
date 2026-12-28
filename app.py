@@ -13,6 +13,9 @@ GROUPME_BOT_ID = os.environ.get("GROUPME_BOT_ID", "")
 STATE_FILE = os.environ.get("STATE_FILE", "wordle_state.json")
 MAX_GUESSES = 6
 
+COLOR_EMOJI = {"green": "🟩", "yellow": "🟨", "gray": "⬜"}
+COLOR_RANK = {"gray": 0, "yellow": 1, "green": 2}
+
 VALID_WORDS = {w.strip().lower() for w in WORDS if len(w.strip()) == 5 and w.strip().isalpha()}
 ANSWER_WORDS = sorted(VALID_WORDS)
 
@@ -44,6 +47,7 @@ def new_game_state(existing_stats: dict | None = None) -> dict:
         "target": random.choice(ANSWER_WORDS),
         "guesses": [],          # list of {"word": str, "sender": str, "colors": list[str]}
         "status": "playing",    # "playing" | "won" | "lost"
+        "letter_colors": {},    # {"A": "green" | "yellow" | "gray"}
         "used_letters": [],     # letters guessed at least once
         "green_letters": [],    # letters confirmed exact (always shown)
         "yellow_letters": [],   # letters confirmed in word (always shown)
@@ -75,11 +79,11 @@ def score_guess(guess: str, target: str) -> list[str]:
 
 
 def colors_to_emoji(colors: list[str]) -> str:
-    mapping = {"green": "🟩", "yellow": "🟨", "gray": "⬜"}
-    return "".join(mapping.get(c, "⬜") for c in colors)
+    return "".join(COLOR_EMOJI.get(c, "⬜") for c in colors)
 
 
 def update_letter_sets(state: dict, guess: str, colors: list[str]) -> None:
+    letter_colors = state.get("letter_colors", {})
     used = set(state.get("used_letters", []))
     greens = set(state.get("green_letters", []))
     yellows = set(state.get("yellow_letters", []))
@@ -87,12 +91,18 @@ def update_letter_sets(state: dict, guess: str, colors: list[str]) -> None:
     for ch, col in zip(guess, colors):
         upper = ch.upper()
         used.add(upper)
+
+        prev = letter_colors.get(upper, "gray")
+        if COLOR_RANK.get(col, 0) > COLOR_RANK.get(prev, 0):
+            letter_colors[upper] = col
+
         if col == "green":
             greens.add(upper)
             yellows.discard(upper)
         elif col == "yellow" and upper not in greens:
             yellows.add(upper)
 
+    state["letter_colors"] = letter_colors
     state["used_letters"] = sorted(used)
     state["green_letters"] = sorted(greens)
     state["yellow_letters"] = sorted(yellows)
@@ -105,13 +115,23 @@ def format_board(state: dict) -> str:
         word_spaced = " ".join(entry["word"].upper())
         lines.append(f"{tiles}  {word_spaced}  ({entry['sender']})")
 
-    greens = ", ".join(state.get("green_letters", [])) or "none"
-    yellows = ", ".join(state.get("yellow_letters", [])) or "none"
-    used = ", ".join(state.get("used_letters", [])) or "none"
+    letter_colors = state.get("letter_colors", {})
+    used_letters = sorted(state.get("used_letters", []))
+
+    if used_letters:
+        used_display = " ".join(
+            f"{COLOR_EMOJI.get(letter_colors.get(ch, 'gray'), '⬜')}{ch}"
+            for ch in used_letters
+        )
+    else:
+        used_display = "none"
+
+    greens = " ".join(f"🟩{ch}" for ch in state.get("green_letters", [])) or "none"
+    yellows = " ".join(f"🟨{ch}" for ch in state.get("yellow_letters", [])) or "none"
 
     lines.append(f"Green: {greens}")
     lines.append(f"Yellow: {yellows}")
-    lines.append(f"Used: {used}")
+    lines.append(f"Used: {used_display}")
     return "\n".join(lines)
 
 
