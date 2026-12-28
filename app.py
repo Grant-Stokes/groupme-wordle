@@ -85,12 +85,13 @@ def update_letter_sets(state: dict, guess: str, colors: list[str]) -> None:
     yellows = set(state.get("yellow_letters", []))
 
     for ch, col in zip(guess, colors):
-        used.add(ch.upper())
+        upper = ch.upper()
+        used.add(upper)
         if col == "green":
-            greens.add(ch.upper())
-            yellows.discard(ch.upper())
-        elif col == "yellow" and ch.upper() not in greens:
-            yellows.add(ch.upper())
+            greens.add(upper)
+            yellows.discard(upper)
+        elif col == "yellow" and upper not in greens:
+            yellows.add(upper)
 
     state["used_letters"] = sorted(used)
     state["green_letters"] = sorted(greens)
@@ -150,6 +151,7 @@ def health():
     return jsonify({"status": "ok", "word_count": len(ANSWER_WORDS)})
 
 
+@app.route("/webhook", methods=["POST"])
 @app.route("/callback", methods=["POST"])
 def callback():
     data = request.get_json(silent=True) or {}
