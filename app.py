@@ -1,262 +1,217 @@
-import datetime
-import hashlib
 import json
 import os
 import random
-import sys
-from pathlib import Path
-from typing import Any
-
-import requests
-from flask import Flask, jsonify, request
-
-app = Flask(__name__)
-
-BOT_ID = os.environ.get("GROUPME_BOT_ID", "").strip()
-STATE_PATH = Path(os.environ.get("WORDLE_STATE_PATH", "wordle_state.json"))
-MAX_GUESSES = 6
+import re
+import urllib.request
+from flask import Flask, request, jsonify
 
 from words_clean import WORDS
 
-VALID_WORDS = set(WORDS)
+app = Flask(__name__)
+
+GROUPME_BOT_ID = os.environ.get("GROUPME_BOT_ID", "")
+STATE_FILE = os.environ.get("STATE_FILE", "wordle_state.json")
+MAX_GUESSES = 6
+
+VALID_WORDS = {w.strip().lower() for w in WORDS if len(w.strip()) == 5 and w.strip().isalpha()}
+ANSWER_WORDS = sorted(VALID_WORDS)
 
 
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and "target" in data:
+                    return data
+        except (OSError, json.JSONDecodeError):
+            pass
 
-def log(msg: str) -> None:
-    print(msg, file=sys.stdout, flush=True)
-
-
-def today_str() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-
-
-def target_for_date(date_str: str) -> str:
-    digest = hashlib.sha256(date_str.encode("utf-8")).hexdigest()
-    idx = int(digest, 16) % len(WORDS)
-    return WORDS[idx]
-
-
-def pick_new_target(exclude: str | None = None) -> str:
-    choices = [w for w in WORDS if w != exclude] if exclude else WORDS
-    return random.choice(choices)
+    state = new_game_state({})
+    save_state(state)
+    return state
 
 
-def default_state(date_str: str, round_num: int = 1, target: str | None = None) -> dict[str, Any]:
+def save_state(state: dict) -> None:
+    tmp_file = f"{STATE_FILE}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp_file, STATE_FILE)
+
+
+def new_game_state(existing_stats: dict | None = None) -> dict:
     return {
-        "date": date_str,
-        "round": round_num,
-        "target": target or target_for_date(date_str),
-        "guesses": [],  # list of {"player": str, "guess": str, "tiles": str}
-        "solved_by": None,
-        "game_over": False,
+        "target": random.choice(ANSWER_WORDS),
+        "guesses": [],          # list of {"word": str, "sender": str, "colors": list[str]}
+        "status": "playing",    # "playing" | "won" | "lost"
+        "used_letters": [],     # letters guessed at least once
+        "green_letters": [],    # letters confirmed exact (always shown)
+        "yellow_letters": [],   # letters confirmed in word (always shown)
+        "stats": existing_stats if isinstance(existing_stats, dict) else {},
     }
 
 
-def load_state() -> dict[str, Any]:
-    today = today_str()
-    if not STATE_PATH.exists():
-        state = default_state(today)
-        save_state(state)
-        return state
+def score_guess(guess: str, target: str) -> list[str]:
+    guess = guess.strip().lower()
+    target = target.strip().lower()
+    colors = ["gray"] * 5
+    remaining = {}
 
-    try:
-        raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except Exception as exc:
-        log(f"[STATE READ ERROR] {exc!r} — resetting state")
-        state = default_state(today)
-        save_state(state)
-        return state
-
-    if raw.get("date") != today:
-        state = default_state(today)
-        save_state(state)
-        return state
-
-    raw.setdefault("round", 1)
-    return raw
-
-
-def save_state(state: dict[str, Any]) -> None:
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = STATE_PATH.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    tmp_path.replace(STATE_PATH)
-
-
-def score_guess(guess: str, target: str) -> str:
-    """Two-pass Wordle scoring so duplicate letters are counted accurately."""
-    result = ["⬜"] * 5
-    remaining: dict[str, int] = {}
-
-    # Pass 1: exact matches (greens)
+    # Pass 1: exact matches (green)
     for i in range(5):
         if guess[i] == target[i]:
-            result[i] = "🟩"
+            colors[i] = "green"
         else:
-            ch = target[i]
-            remaining[ch] = remaining.get(ch, 0) + 1
+            remaining[target[i]] = remaining.get(target[i], 0) + 1
 
-    # Pass 2: misplaced matches (yellows)
+    # Pass 2: misplaced matches (yellow)
     for i in range(5):
-        if result[i] == "🟩":
-            continue
         ch = guess[i]
-        if remaining.get(ch, 0) > 0:
-            result[i] = "🟨"
+        if colors[i] == "gray" and remaining.get(ch, 0) > 0:
+            colors[i] = "yellow"
             remaining[ch] -= 1
 
-    return "".join(result)
+    return colors
 
 
-def letter_summary(guesses: list[dict[str, Any]]) -> dict[str, list[str]]:
-    status: dict[str, str] = {}
-    priority = {"⬜": 1, "🟨": 2, "🟩": 3}
-
-    for entry in guesses:
-        word = entry.get("guess", "")
-        tiles = list(entry.get("tiles", ""))
-        for ch, tile in zip(word, tiles):
-            if tile not in priority:
-                continue
-            if priority[tile] > priority.get(status.get(ch, ""), 0):
-                status[ch] = tile
-
-    return {
-        "greens": sorted(k for k, v in status.items() if v == "🟩"),
-        "yellows": sorted(k for k, v in status.items() if v == "🟨"),
-        "ruled_out": sorted(k for k, v in status.items() if v == "⬜"),
-        "all_used": sorted(status.keys()),
-    }
+def colors_to_emoji(colors: list[str]) -> str:
+    mapping = {"green": "🟩", "yellow": "🟨", "gray": "⬜"}
+    return "".join(mapping.get(c, "⬜") for c in colors)
 
 
-def format_letters(guesses: list[dict[str, Any]]) -> str:
-    if not guesses:
-        return "Letters: none yet"
+def update_letter_sets(state: dict, guess: str, colors: list[str]) -> None:
+    used = set(state.get("used_letters", []))
+    greens = set(state.get("green_letters", []))
+    yellows = set(state.get("yellow_letters", []))
 
-    summary = letter_summary(guesses)
-    parts = ["Letters used:"]
-    if summary["greens"]:
-        parts.append("🟩 " + ", ".join(summary["greens"]))
-    if summary["yellows"]:
-        parts.append("🟨 " + ", ".join(summary["yellows"]))
-    if summary["ruled_out"]:
-        parts.append("⬜ " + ", ".join(summary["ruled_out"]))
-    return "\n".join(parts)
+    for ch, col in zip(guess, colors):
+        used.add(ch.upper())
+        if col == "green":
+            greens.add(ch.upper())
+            yellows.discard(ch.upper())
+        elif col == "yellow" and ch.upper() not in greens:
+            yellows.add(ch.upper())
+
+    state["used_letters"] = sorted(used)
+    state["green_letters"] = sorted(greens)
+    state["yellow_letters"] = sorted(yellows)
 
 
-def format_board(state: dict[str, Any]) -> str:
-    guesses = state["guesses"]
-    round_num = state.get("round", 1)
-    header = f"Wordle ({state['date']} • Round {round_num}) — {len(guesses)}/{MAX_GUESSES}"
+def format_board(state: dict) -> str:
+    lines = [f"Wordle ({len(state['guesses'])}/{MAX_GUESSES})"]
+    for entry in state["guesses"]:
+        tiles = colors_to_emoji(entry["colors"])
+        word_spaced = " ".join(entry["word"].upper())
+        lines.append(f"{tiles}  {word_spaced}  ({entry['sender']})")
 
-    lines = [header]
-    for i, entry in enumerate(guesses, start=1):
-        lines.append(f"{i}. {entry['tiles']}  {entry['guess']} ({entry['player']})")
+    greens = ", ".join(state.get("green_letters", [])) or "none"
+    yellows = ", ".join(state.get("yellow_letters", [])) or "none"
+    used = ", ".join(state.get("used_letters", [])) or "none"
 
-    lines.append(format_letters(guesses))
-
-    if state["solved_by"]:
-        lines.append(f"Solved by {state['solved_by']}! Send !newword to start the next round.")
-    elif state["game_over"]:
-        lines.append(f"Out of guesses! Word was {state['target']}. Send !newword to start the next round.")
-
+    lines.append(f"Green: {greens}")
+    lines.append(f"Yellow: {yellows}")
+    lines.append(f"Used: {used}")
     return "\n".join(lines)
 
 
-def start_new_round(player: str) -> str:
-    current = load_state()
-    next_round = current.get("round", 1) + 1
-    new_target = pick_new_target(exclude=current.get("target"))
-    state = default_state(today_str(), round_num=next_round, target=new_target)
-    save_state(state)
-    return f"{player} started a new word!\n" + format_board(state)
+def format_stats(state: dict) -> str:
+    stats = state.get("stats", {})
+    if not stats:
+        return "No stats recorded yet."
+    rows = ["Player Stats:"]
+    for player, s in sorted(stats.items(), key=lambda x: (-x[1].get("wins", 0), x[0])):
+        wins = s.get("wins", 0)
+        guesses = s.get("guesses", 0)
+        rows.append(f"- {player}: {wins} wins, {guesses} guesses")
+    return "\n".join(rows)
 
 
-def handle_guess(player: str, guess: str) -> str:
-    state = load_state()
-    clean = "".join(ch for ch in guess.upper() if ch.isalpha())
-
-    if len(clean) != 5:
-        return "Guesses must be exactly 5 letters (example: !guess CRANE)."
-
-    if state["game_over"]:
-        return (
-            f"Round {state.get('round', 1)} is already finished! "
-            f"Send !newword to start a fresh word.\n" + format_board(state)
-        )
-
-    tiles = score_guess(clean, state["target"])
-    state["guesses"].append({"player": player, "guess": clean, "tiles": tiles})
-
-    if clean == state["target"]:
-        state["solved_by"] = player
-        state["game_over"] = True
-    elif len(state["guesses"]) >= MAX_GUESSES:
-        state["game_over"] = True
-
-    save_state(state)
-    return format_board(state)
-
-
-def post_to_groupme(text: str) -> None:
-    if not BOT_ID or BOT_ID == "YOUR_BOT_ID_HERE":
-        log(f"[DRY RUN] {text}")
+def send_groupme_message(text: str) -> None:
+    if not GROUPME_BOT_ID:
+        app.logger.warning("GROUPME_BOT_ID not set; message not sent:\n%s", text)
         return
 
+    payload = json.dumps({"bot_id": GROUPME_BOT_ID, "text": text}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.groupme.com/v3/bots/post",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
     try:
-        resp = requests.post(
-            "https://api.groupme.com/v3/bots/post",
-            json={"bot_id": BOT_ID, "text": text},
-            timeout=10,
-        )
-        log(f"[GROUPME POST] status={resp.status_code} body={resp.text}")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
     except Exception as exc:
-        log(f"[GROUPME POST ERROR] {exc!r}")
+        app.logger.error("GroupMe post failed: %s", exc)
 
 
-@app.get("/")
-def index():
-    return jsonify({"ok": True, "service": "groupme-wordle"}), 200
-
-
-@app.get("/health")
+@app.route("/", methods=["GET"])
 def health():
-    return jsonify({"ok": True}), 200
+    return jsonify({"status": "ok", "word_count": len(ANSWER_WORDS)})
 
 
-@app.post("/webhook")
-def webhook():
+@app.route("/callback", methods=["POST"])
+def callback():
     data = request.get_json(silent=True) or {}
-    sender_type = data.get("sender_type")
-    sender_name = (data.get("name") or "Player").strip()
+    if data.get("sender_type") == "bot":
+        return jsonify({"status": "ignored"}), 200
+
     text = (data.get("text") or "").strip()
+    sender = (data.get("name") or "Player").strip()
+    lower_text = text.lower()
 
-    log(f"[WEBHOOK] sender_type={sender_type!r} name={sender_name!r} text={text!r}")
+    state = load_state()
 
-    if sender_type == "bot":
-        log("[WEBHOOK] Ignored bot message")
-        return jsonify({"ok": True}), 200
+    if lower_text == "!newword":
+        state = new_game_state(state.get("stats", {}))
+        save_state(state)
+        send_groupme_message(f"New Wordle started! Guess a 5-letter word ({MAX_GUESSES} tries).")
+        return jsonify({"status": "reset"}), 200
 
-    try:
-        lower = text.lower()
-        if lower == "!wordle":
-            state = load_state()
-            post_to_groupme(format_board(state))
-        elif lower == "!letters":
-            state = load_state()
-            post_to_groupme(format_letters(state["guesses"]))
-        elif lower == "!newword":
-            post_to_groupme(start_new_round(sender_name))
-        elif lower.startswith("!guess"):
-            parts = text.split(maxsplit=1)
-            guess = parts[1].strip() if len(parts) > 1 else ""
-            post_to_groupme(handle_guess(sender_name, guess))
-    except Exception as exc:
-        log(f"[WEBHOOK ERROR] {exc!r}")
+    if lower_text == "!board":
+        send_groupme_message(format_board(state))
+        return jsonify({"status": "board"}), 200
 
-    return jsonify({"ok": True}), 200
+    if lower_text == "!stats":
+        send_groupme_message(format_stats(state))
+        return jsonify({"status": "stats"}), 200
+
+    match = re.fullmatch(r"(?:!guess\s+)?([a-zA-Z]{5})", text)
+    if not match:
+        return jsonify({"status": "ignored"}), 200
+
+    if state["status"] != "playing":
+        send_groupme_message(
+            f"Round is over ({state['status']}). Word was {state['target'].upper()}. Use !newword to play again."
+        )
+        return jsonify({"status": "round_over"}), 200
+
+    guess = match.group(1).lower()
+    if guess not in VALID_WORDS:
+        send_groupme_message(f"'{guess.upper()}' isn't in the word list.")
+        return jsonify({"status": "invalid_word"}), 200
+
+    colors = score_guess(guess, state["target"])
+    state["guesses"].append({"word": guess, "sender": sender, "colors": colors})
+    update_letter_sets(state, guess, colors)
+
+    player_stats = state["stats"].setdefault(sender, {"wins": 0, "guesses": 0})
+    player_stats["guesses"] += 1
+
+    reply = format_board(state)
+    if guess == state["target"]:
+        state["status"] = "won"
+        player_stats["wins"] += 1
+        reply += f"\nSolved by {sender}! Word: {state['target'].upper()} (use !newword for next round)."
+    elif len(state["guesses"]) >= MAX_GUESSES:
+        state["status"] = "lost"
+        reply += f"\nOut of guesses! Word was {state['target'].upper()} (use !newword for next round)."
+
+    save_state(state)
+    send_groupme_message(reply)
+    return jsonify({"status": "scored", "colors": colors}), 200
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5000"))
+    port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
