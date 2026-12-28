@@ -346,7 +346,7 @@ def letter_summary(guesses: list[dict[str, Any]]) -> dict[str, list[str]]:
 
 def format_letters(guesses: list[dict[str, Any]]) -> str:
     if not guesses:
-        return "No letters used yet this round."
+        return "Letters: none yet"
 
     summary = letter_summary(guesses)
     parts = ["Letters used:"]
@@ -363,16 +363,12 @@ def format_board(state: dict[str, Any]) -> str:
     guesses = state["guesses"]
     round_num = state.get("round", 1)
     header = f"Wordle ({state['date']} • Round {round_num}) — {len(guesses)}/{MAX_GUESSES}"
-    if not guesses:
-        return header
 
     lines = [header]
     for i, entry in enumerate(guesses, start=1):
         lines.append(f"{i}. {entry['tiles']}  {entry['guess']} ({entry['player']})")
 
-    summary = letter_summary(guesses)
-    if summary["all_used"]:
-        lines.append("Used: " + " ".join(summary["all_used"]))
+    lines.append(format_letters(guesses))
 
     if state["solved_by"]:
         lines.append(f"Solved by {state['solved_by']}! Send !newword to start the next round.")
