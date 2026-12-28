@@ -30,11 +30,12 @@ def today_str() -> str:
 def target_for_date(date_str: str) -> str:
     digest = hashlib.sha256(date_str.encode("utf-8")).hexdigest()
     idx = int(digest, 16) % len(WORDS)
-    return WORDS[idx]
+    return WORDS[idx].upper()
 
 
 def pick_new_target(exclude: str | None = None) -> str:
-    choices = [w for w in WORDS if w != exclude] if exclude else WORDS
+    excluded = exclude.upper() if exclude else None
+    choices = [w.upper() for w in WORDS if w.upper() != excluded] if excluded else [w.upper() for w in WORDS]
     return random.choice(choices)
 
 
@@ -42,7 +43,7 @@ def default_state(date_str: str, round_num: int = 1, target: str | None = None) 
     return {
         "date": date_str,
         "round": round_num,
-        "target": target or target_for_date(date_str),
+        "target": (target or target_for_date(date_str)).upper(),
         "guesses": [],  # list of {"player": str, "guess": str, "tiles": str}
         "solved_by": None,
         "game_over": False,
@@ -70,6 +71,8 @@ def load_state() -> dict[str, Any]:
         return state
 
     raw.setdefault("round", 1)
+    if isinstance(raw.get("target"), str):
+        raw["target"] = raw["target"].upper()
     return raw
 
 
@@ -82,6 +85,8 @@ def save_state(state: dict[str, Any]) -> None:
 
 def score_guess(guess: str, target: str) -> str:
     """Two-pass Wordle scoring so duplicate letters are counted accurately."""
+    guess = guess.upper()
+    target = target.upper()
     result = ["⬜"] * 5
     remaining: dict[str, int] = {}
 
@@ -117,10 +122,12 @@ def letter_summary(guesses: list[dict[str, Any]]) -> dict[str, list[str]]:
         "WHITE": "⬜",
         "GRAY": "⬜",
         "GREY": "⬜",
+        "🟪": "⬜",
+        "PURPLE": "⬜",
     }
 
     for entry in guesses:
-        word = entry.get("guess", "").upper()
+        word = str(entry.get("guess", "")).upper()
         raw_tiles = str(entry.get("tiles", "")).replace("\ufe0f", "")
         tiles = [normalize.get(t, t) for t in raw_tiles if t.strip()]
         for ch, tile in zip(word, tiles):
@@ -159,14 +166,16 @@ def format_board(state: dict[str, Any]) -> str:
 
     lines = [header]
     for i, entry in enumerate(guesses, start=1):
-        lines.append(f"{i}. {entry['tiles']}  {entry['guess']} ({entry['player']})")
+        guess_upper = str(entry["guess"]).upper()
+        lines.append(f"{i}. {entry['tiles']}  {guess_upper} ({entry['player']})")
 
     lines.append(format_letters(guesses))
 
+    target_upper = str(state["target"]).upper()
     if state["solved_by"]:
         lines.append(f"Solved by {state['solved_by']}! Send !newword to start the next round.")
     elif state["game_over"]:
-        lines.append(f"Out of guesses! Word was {state['target']}. Send !newword to start the next round.")
+        lines.append(f"Out of guesses! Word was {target_upper}. Send !newword to start the next round.")
 
     return "\n".join(lines)
 
@@ -193,10 +202,11 @@ def handle_guess(player: str, guess: str) -> str:
             f"Send !newword to start a fresh word.\n" + format_board(state)
         )
 
-    tiles = score_guess(clean, state["target"])
+    target_upper = str(state["target"]).upper()
+    tiles = score_guess(clean, target_upper)
     state["guesses"].append({"player": player, "guess": clean, "tiles": tiles})
 
-    if clean == state["target"]:
+    if clean == target_upper:
         state["solved_by"] = player
         state["game_over"] = True
     elif len(state["guesses"]) >= MAX_GUESSES:
