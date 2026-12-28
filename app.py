@@ -323,6 +323,42 @@ def score_guess(guess: str, target: str) -> str:
     return "".join(result)
 
 
+def letter_summary(guesses: list[dict[str, Any]]) -> dict[str, list[str]]:
+    status: dict[str, str] = {}
+    priority = {"⬜": 1, "🟨": 2, "🟩": 3}
+
+    for entry in guesses:
+        word = entry.get("guess", "")
+        tiles = list(entry.get("tiles", ""))
+        for ch, tile in zip(word, tiles):
+            if tile not in priority:
+                continue
+            if priority[tile] > priority.get(status.get(ch, ""), 0):
+                status[ch] = tile
+
+    return {
+        "greens": sorted(k for k, v in status.items() if v == "🟩"),
+        "yellows": sorted(k for k, v in status.items() if v == "🟨"),
+        "ruled_out": sorted(k for k, v in status.items() if v == "⬜"),
+        "all_used": sorted(status.keys()),
+    }
+
+
+def format_letters(guesses: list[dict[str, Any]]) -> str:
+    if not guesses:
+        return "No letters used yet this round."
+
+    summary = letter_summary(guesses)
+    parts = ["Letters used:"]
+    if summary["greens"]:
+        parts.append("🟩 " + ", ".join(summary["greens"]))
+    if summary["yellows"]:
+        parts.append("🟨 " + ", ".join(summary["yellows"]))
+    if summary["ruled_out"]:
+        parts.append("⬜ " + ", ".join(summary["ruled_out"]))
+    return "\n".join(parts)
+
+
 def format_board(state: dict[str, Any]) -> str:
     guesses = state["guesses"]
     round_num = state.get("round", 1)
@@ -333,6 +369,10 @@ def format_board(state: dict[str, Any]) -> str:
     lines = [header]
     for i, entry in enumerate(guesses, start=1):
         lines.append(f"{i}. {entry['tiles']}  {entry['guess']} ({entry['player']})")
+
+    summary = letter_summary(guesses)
+    if summary["all_used"]:
+        lines.append("Used: " + " ".join(summary["all_used"]))
 
     if state["solved_by"]:
         lines.append(f"Solved by {state['solved_by']}! Send !newword to start the next round.")
@@ -421,6 +461,9 @@ def webhook():
         if lower == "!wordle":
             state = load_state()
             post_to_groupme(format_board(state))
+        elif lower == "!letters":
+            state = load_state()
+            post_to_groupme(format_letters(state["guesses"]))
         elif lower == "!newword":
             post_to_groupme(start_new_round(sender_name))
         elif lower.startswith("!guess"):
