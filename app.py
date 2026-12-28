@@ -108,10 +108,21 @@ def score_guess(guess: str, target: str) -> str:
 def letter_summary(guesses: list[dict[str, Any]]) -> dict[str, list[str]]:
     status: dict[str, str] = {}
     priority = {"⬜": 1, "🟨": 2, "🟩": 3}
+    normalize = {
+        "🟩": "🟩",
+        "GREEN": "🟩",
+        "🟨": "🟨",
+        "YELLOW": "🟨",
+        "⬜": "⬜",
+        "WHITE": "⬜",
+        "GRAY": "⬜",
+        "GREY": "⬜",
+    }
 
     for entry in guesses:
-        word = entry.get("guess", "")
-        tiles = list(entry.get("tiles", ""))
+        word = entry.get("guess", "").upper()
+        raw_tiles = str(entry.get("tiles", "")).replace("\ufe0f", "")
+        tiles = [normalize.get(t, t) for t in raw_tiles if t.strip()]
         for ch, tile in zip(word, tiles):
             if tile not in priority:
                 continue
